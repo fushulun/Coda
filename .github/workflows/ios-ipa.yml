@@ -55,9 +55,13 @@ env:
   SCHEME: CodaIOS
   WORKSPACE: ios/CodaIOS.xcworkspace
   BUNDLE_ID: wow.caicai.coda
-  # 与 ci.yml / release.yml 保持一致：runner 默认 Xcode 随镜像漂移，
-  # 0.1.5 用当时默认 Xcode 编出来的包在 explore 页崩溃。只在 pin 不在时回退。
+  # Intel（x86_64）runner：macos-13 已于 2025-12 下线，macos-15-intel 是
+  # GitHub 最后一个托管 Intel 镜像（支持到 2027-08）。它装不了 Xcode 26——
+  # macOS 26 已不支持 Intel——所以下面的 pin 只在该路径存在时才用，否则回退
+  # 到镜像自带的默认 Xcode。Swift tools 6.1 需要 Swift 6.1 / Xcode 16.3+，
+  # 这一步会在下面显式校验，版本不够就当场报错而不是等 SPM 抛天书。
   PINNED_XCODE: /Applications/Xcode_26.3.app
+  SWIFT_TOOLS_REQUIRED: "6.1"
   INPUT_VERSION: ${{ github.event.inputs.version }}
   INPUT_BUILD_NUMBER: ${{ github.event.inputs.build_number }}
   INPUT_SIGNED: ${{ github.event.inputs.signed }}
@@ -70,7 +74,9 @@ env:
 
 jobs:
   ipa:
-    runs-on: macos-26
+    # Intel x86_64: macos-15-intel is the last GitHub-hosted Intel image.
+    # macos-13 was retired in December 2025, so naming it here would queue forever.
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -82,11 +88,19 @@ jobs:
           if [ -d "$PINNED_XCODE" ]; then
             echo "DEVELOPER_DIR=$PINNED_XCODE/Contents/Developer" >> "$GITHUB_ENV"
           else
-            echo "::notice::Pinned Xcode $PINNED_XCODE is missing on this runner; using the image default."
+            echo "::notice::Pinned Xcode $PINNED_XCODE is missing on this Intel runner (Xcode 26 is arm64-only); using the image default."
             echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
           fi
           xcodebuild -version
           swift --version
+          # Package.swift declares swift-tools-version 6.1. Fail here with a readable
+          # message rather than letting swift-package-manager complain about it later.
+          SWIFT_VERSION=$(swift --version | sed -n 's/.*Swift version \([0-9]*\.[0-9]*\).*/\1/p' | head -1)
+          echo "Swift $SWIFT_VERSION, required $SWIFT_TOOLS_REQUIRED"
+          if [ "$(printf '%s\n%s\n' "$SWIFT_TOOLS_REQUIRED" "$SWIFT_VERSION" | sort -V | head -1)" != "$SWIFT_TOOLS_REQUIRED" ]; then
+            echo "::error::Package.swift needs Swift $SWIFT_TOOLS_REQUIRED (Xcode 16.3+); this runner has $SWIFT_VERSION"
+            exit 1
+          fi
 
       - name: Verify workspace and scheme
         run: |
@@ -97,8 +111,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/spm
-          key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
-          restore-keys: spm-${{ runner.os }}-
+          key: spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: spm-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Resolve version
         id: version
