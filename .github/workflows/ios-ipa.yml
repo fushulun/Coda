@@ -1,0 +1,273 @@
+# Coda iOS IPA — 只产出 .ipa，不自动构建。
+#
+# 触发：只有手动（Actions ▸ iOS IPA ▸ Run workflow）。没有 push / tag 触发器，
+# 不会因为你推代码就自动跑一次 runner。
+#
+# 默认 unsigned：不需要任何 secret，和 release.yml 里的 iOS 步骤同一条路——
+# 关掉签名编译，再把 .app 重新塞进 Payload/ 打包成合法 .ipa，可直接用
+# AltStore / Sideloadly / 爱思 等工具二次签名后装。
+#
+# 需要真机直装时，勾 signed 并配好这三个 repository secrets：
+#   IOS_CERTIFICATE_P12       .p12 证书的 base64
+#   IOS_CERTIFICATE_PASSWORD  该 .p12 的密码
+#   IOS_PROVISIONING_PROFILE  .mobileprovision 的 base64（bundle id 必须是 wow.caicai.coda）
+#   IOS_TEAM_ID               可选，缺省取描述文件里的 TeamIdentifier
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "MARKETING_VERSION；留空则读 Config/Shared.xcconfig"
+        required: false
+        default: ""
+      build_number:
+        description: "CFBundleVersion；留空则 100 + commit 数"
+        required: false
+        default: ""
+      signed:
+        description: "打签名（需要上面三个 secrets）"
+        type: boolean
+        default: false
+      export_method:
+        description: "签名导出方式"
+        type: choice
+        options:
+          - development
+          - ad-hoc
+          - enterprise
+          - app-store
+        default: development
+      sign_identity:
+        description: "签名身份"
+        required: false
+        default: "Apple Distribution"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_NAME: Coda
+  SCHEME: CodaIOS
+  WORKSPACE: ios/CodaIOS.xcworkspace
+  BUNDLE_ID: wow.caicai.coda
+  # 与 ci.yml / release.yml 保持一致：runner 默认 Xcode 随镜像漂移，
+  # 0.1.5 用当时默认 Xcode 编出来的包在 explore 页崩溃。只在 pin 不在时回退。
+  PINNED_XCODE: /Applications/Xcode_26.3.app
+  INPUT_VERSION: ${{ github.event.inputs.version }}
+  INPUT_BUILD_NUMBER: ${{ github.event.inputs.build_number }}
+  INPUT_SIGNED: ${{ github.event.inputs.signed }}
+  EXPORT_METHOD: ${{ github.event.inputs.export_method || 'development' }}
+  SIGN_IDENTITY: ${{ github.event.inputs.sign_identity || 'Apple Distribution' }}
+  IOS_CERT_P12: ${{ secrets.IOS_CERTIFICATE_P12 }}
+  IOS_CERT_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+  IOS_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+  IOS_TEAM: ${{ secrets.IOS_TEAM_ID }}
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build number 用 commit 数，和 release.yml 同源
+
+      - name: Select Xcode
+        run: |
+          if [ -d "$PINNED_XCODE" ]; then
+            echo "DEVELOPER_DIR=$PINNED_XCODE/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            echo "::notice::Pinned Xcode $PINNED_XCODE is missing on this runner; using the image default."
+            echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Verify workspace and scheme
+        run: |
+          [ -d "$WORKSPACE" ] || { echo "Missing $WORKSPACE — the generated project is tracked, so this checkout looks wrong." >&2; exit 1; }
+          xcodebuild -workspace "$WORKSPACE" -list
+
+      - name: Cache SwiftPM checkouts
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/spm
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: spm-${{ runner.os }}-
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION=$(sed -n 's/^MARKETING_VERSION *= *//p' "Sources/iOS&iPadOS/Config/Shared.xcconfig" | head -1 | tr -d '[:space:]')
+          fi
+          [ -n "$VERSION" ] || { echo "Could not read MARKETING_VERSION from Config/Shared.xcconfig" >&2; exit 1; }
+          BUILD_NUMBER="${INPUT_BUILD_NUMBER:-$((100 + $(git rev-list --count HEAD)))}"
+          {
+            echo "VERSION=$VERSION"
+            echo "BUILD_NUMBER=$BUILD_NUMBER"
+          } >> "$GITHUB_ENV"
+          {
+            echo "version=$VERSION"
+            echo "build_number=$BUILD_NUMBER"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building $APP_NAME $VERSION ($BUILD_NUMBER)"
+
+      - name: Decide signing mode
+        run: |
+          if [ "${INPUT_SIGNED:-false}" != "true" ]; then
+            echo "SIGN_MODE=unsigned" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          MISSING=""
+          [ -n "$IOS_CERT_P12" ] || MISSING="$MISSING IOS_CERTIFICATE_P12"
+          [ -n "$IOS_CERT_PASSWORD" ] || MISSING="$MISSING IOS_CERTIFICATE_PASSWORD"
+          [ -n "$IOS_PROFILE" ] || MISSING="$MISSING IOS_PROVISIONING_PROFILE"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Signed build requested, but these secrets are unset:$MISSING"
+            exit 1
+          fi
+          echo "SIGN_MODE=signed" >> "$GITHUB_ENV"
+
+      - name: Import signing identity and profile
+        if: env.SIGN_MODE == 'signed'
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$IOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$IOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security default-keychain -s "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+          echo "$IOS_PROFILE" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/profile.plist")
+          PROFILE_TEAM=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$RUNNER_TEMP/profile.plist")
+          PROFILE_APPID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$RUNNER_TEMP/profile.plist")
+          case "$PROFILE_APPID" in
+            *".$BUNDLE_ID") : ;;
+            *)
+              echo "::error::Profile is for $PROFILE_APPID, but the app builds as $BUNDLE_ID"
+              exit 1
+              ;;
+          esac
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$RUNNER_TEMP/profile.mobileprovision" \
+            "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          {
+            echo "PROFILE_SPECIFIER=$PROFILE_NAME"
+            echo "TEAM_ID=${IOS_TEAM:-$PROFILE_TEAM}"
+          } >> "$GITHUB_ENV"
+          security find-identity -v -p codesigning
+
+      - name: Archive (signed)
+        if: env.SIGN_MODE == 'signed'
+        run: |
+          xcodebuild archive \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_SPECIFIER" \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
+
+      - name: Export (signed)
+        if: env.SIGN_MODE == 'signed'
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>${EXPORT_METHOD}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BUNDLE_ID}</key><string>${PROFILE_SPECIFIER}</string>
+            </dict>
+            <key>stripSwiftSymbols</key><true/>
+            <key>uploadSymbols</key><false/>
+            <key>compileBitcode</key><false/>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates
+          mkdir -p dist
+          find "$RUNNER_TEMP/export" -name '*.ipa' -exec cp {} "dist/$APP_NAME-iOS-$VERSION.ipa" \;
+          ls -la dist/
+
+      - name: Build (unsigned)
+        if: env.SIGN_MODE == 'unsigned'
+        run: |
+          xcodebuild build \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
+
+      - name: Package IPA (unsigned)
+        if: env.SIGN_MODE == 'unsigned'
+        run: |
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/$SCHEME.app"
+          [ -d "$APP" ] || { echo "Build produced no $APP" >&2; exit 1; }
+          mkdir -p dist "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
+          ls -la dist/
+
+      - name: Inspect IPA
+        run: |
+          IPA="dist/$APP_NAME-iOS-$VERSION.ipa"
+          [ -f "$IPA" ] || { echo "No IPA at $IPA" >&2; exit 1; }
+          du -h "$IPA"
+          unzip -l "$IPA" | sed -n '1,12p'
+          {
+            echo "### $APP_NAME iOS $VERSION ($BUILD_NUMBER)"
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| mode | \`$SIGN_MODE\` |"
+            echo "| ipa | \`$IPA\` |"
+            echo "| size | $(du -h "$IPA" | cut -f1) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-iOS-${{ steps.version.outputs.version }}
+          path: dist/*.ipa
+          if-no-files-found: error
+          retention-days: 30
